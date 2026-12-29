@@ -20,7 +20,7 @@ constexpr uint64_t kCrowd = 0xf0ee2d080c271362ull;
 constexpr uint64_t kMenuFill = 0xc8d8fe9212aec12cull;
 // The marks over the players (chosen player, off-screen arrows) and the radar, one picture a draw. The game places the marks with
 // the match camera, which is as wide as the screen (src/fifa09_wide.cpp): they are where they belong and only their own width is
-// narrowed; the radar and its dots go to the 16:9 middle with the rest of the menus.
+// narrowed; the radar and its dots go to the 16:9 middle with the rest of the menus. The players' names (online) are in it too.
 constexpr uint64_t kMarks = 0x6a92785719e69132ull;
 constexpr uint32_t kMarksTag = 1;
 }  // namespace
@@ -39,9 +39,30 @@ uint32_t Fifa09RewriteShader(uint64_t hash, std::string& hlsl, bool pixel) {
     hlsl.insert(end, R"(
     if (vuser[0].x > 0.0)
     {
-        float middle = 0;
-        [unroll] for (int i = 0; i < 4; i++) middle += VFetch(95, float((vindex & ~3u) + uint(i)), 5, 0, 37, true, false).x * 0.25;
-        opos.x += (r2.x - middle) * vc[0].z * (vuser[0].x - 1.0);
+        // the mark's middle; for a name (letters, one quad each) the middle of the whole word: the letters before and after on the same line
+        #define QUAD(q) ((VFetch(95, float((q) * 4u), 5, 0, 37, true, false).xy + VFetch(95, float((q) * 4u + 2u), 5, 0, 37, true, false).xy) * 0.5)
+        const uint quad = vindex >> 2;
+        float left = QUAD(quad).x, right = left;
+        if (vuser[0].y > 0.0)
+        {
+            const float2 near = float2(0.05, 0.05);
+            float2 at = QUAD(quad);
+            uint q = quad;
+            [loop] for (int i = 0; i < 24 && q > 0u; i++)
+            {
+                const float2 next = QUAD(q - 1u);
+                if (!all(abs((next - at) * vc[0].zw) < near)) break;
+                at = next; left = at.x; q--;
+            }
+            at = QUAD(quad);
+            [loop] for (int k = 1; k <= 24; k++)
+            {
+                const float2 next = QUAD(quad + uint(k));
+                if (!all(abs((next - at) * vc[0].zw) < near)) break;
+                at = next; right = at.x;
+            }
+        }
+        opos.x += (r2.x - (left + right) * 0.5) * vc[0].z * (vuser[0].x - 1.0);
     })");
     return kMarksTag;
   }
@@ -69,10 +90,10 @@ uint32_t Fifa09RewriteShader(uint64_t hash, std::string& hlsl, bool pixel) {
   return 0;
 }
 
-// A mark over a player, not the radar: by the picture's size (the pitch is 256x128, in Be A Pro 256x256; its dots 16x16).
-bool Fifa09IsMark(uint64_t vs) {
-  if (vs != kMarks) return false;
-  const uint32_t size = regpu::DrawRegister(0x4802);
-  const uint32_t width = (size & 0x1FFF) + 1;
-  return width > 16 && width < 256;
+// A mark over a player, not the radar: by its picture. 1 = a sign (32x32), 2 = a player's name in an online match (letters, 256x256 in 32 bits a pixel);
+// 0 = the radar: its pitch (256x128, in Be A Pro 256x256, both DXT3) and its dots (16x16).
+int Fifa09Mark(uint64_t vs) {
+  if (vs != kMarks) return 0;
+  const uint32_t width = (regpu::DrawRegister(0x4802) & 0x1FFF) + 1, format = regpu::DrawRegister(0x4801) & 0x3F;
+  return width == 256 ? (format == 6 ? 2 : 0) : width > 16 ? 1 : 0;
 }

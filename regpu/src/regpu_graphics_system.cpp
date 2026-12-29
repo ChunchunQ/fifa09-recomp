@@ -462,10 +462,10 @@ void ReGpuGraphicsSystem::FillHost()
     host.neuralAfterDraw = [](uint64_t, uint64_t ps) { return ps == 0x2746c5bc8f08f301ull || ps == 0x5a8a2485430c3a30ull; };
     // [wide] the menus, the score and the names: fills, pictures, letters
     host.wideHud = [](uint64_t vs, uint64_t) { return vs == 0xc8d8fe9212aec12cull || vs == 0xf7cea1cddd6b21e8ull || vs == 0xf40b5d508ebf5126ull; };
-    host.wideFlat = [](uint64_t vs, uint64_t) { return Fifa09IsMark(vs); };
+    host.wideFlat = [](uint64_t vs, uint64_t) { return Fifa09Mark(vs) != 0; };
     host.onDraw = [](uint64_t vs, uint64_t, uint32_t, uint32_t, const float (*)[4], float user[4][4]) {
         const float by = g_wide.load(std::memory_order_relaxed);
-        if (by > 1.0f && Fifa09IsMark(vs)) user[0][0] = 1.0f / by;
+        if (const int mark = by > 1.0f ? Fifa09Mark(vs) : 0) user[0][0] = 1.0f / by, user[0][1] = float(mark - 1);
     };
     host.rewriteShader = Fifa09RewriteShader; // the stadium screens without stripes (fifa09_shader_fixes.cpp)
     FifaBootArtStart();
