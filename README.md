@@ -22,6 +22,7 @@ The ready build also has online play through [NOBK Online](https://nobkonline.co
 ## What it does
 
 - Up to 4K and 240 FPS. Game speed stays the same at every frame rate; cutscenes and replays are no longer held at 30 / 40 FPS.
+- 21:9 and 32:9 screens: a wider view of the match, with menus, score and radar unstretched.
 - NVIDIA DLSS, DLAA and DLSS 5 neural rendering, AMD FSR, MSAA and anisotropic filtering.
 - PlayStation buttons or your keyboard keys in the game's own menus.
 - The first start prepares everything for your graphics card behind a progress screen, so the matches do not stop for it.
@@ -35,6 +36,10 @@ The ready build also has online play through [NOBK Online](https://nobkonline.co
 720p and 4K, the same frame:
 
 ![720p and 4K](docs/img/res.jpg)
+
+On a 21:9 screen:
+
+![A match at 21:9](docs/img/wide.jpg)
 
 DLSS 5 off and on, the same frame:
 
@@ -57,6 +62,7 @@ Settings are in `fifa09.toml` beside `fifa09.exe`, for example:
 
 ```toml
 fifa09_render = "auto"           # auto, 720p, 1080p, 1440p, 4k
+fifa09_wide = "full"             # on screens wider than 16:9: full, 16:9 (between bars)
 fifa09_frame_rate = 60           # 30, 60, 120, 144, 165, 180, 240
 fifa09_vsync = true
 fifa09_button_icons = "auto"     # auto (your keys), xbox, ps, kb

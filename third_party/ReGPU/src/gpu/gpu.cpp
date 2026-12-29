@@ -568,6 +568,54 @@ static int CopyGuestReleased(uint32_t* dst, uint32_t address, uint32_t dwords, u
     return ok ? 2 : 0;
 }
 
+// Where memory the title released cannot be read: under Wine / Proton, and with REGPU_FORCE_COPY (the copy path
+// leaves it no-access on Windows too).
+static bool ReleasedMemoryFaults()
+{
+    static const bool on = [] {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        return (nt && GetProcAddress(nt, "wine_get_version") != nullptr) || getenv("REGPU_FORCE_COPY") != nullptr;
+    }();
+    return on;
+}
+
+// [deckconst] Data a packet points at (constants, microcode) that the title may have released before the command
+// processor gets to it: the console's GPU reads physical memory whatever the CPU's mapping says. FIFA 10 on a Steam
+// Deck crashed in LOAD_ALU_CONSTANT reading AF15C000 at the first menu. Returns the memory itself where
+// it stays readable (Windows: no copy, no check), else a guarded copy that is good until this thread's next call;
+// nullptr when nothing can read it.
+static const uint32_t* ReadPacketData(uint32_t address, uint32_t dwords)
+{
+    const uint32_t* const memory = GuestPtr<uint32_t>(address);
+    if (!ReleasedMemoryFaults())
+        return memory;
+    static thread_local std::vector<uint32_t> copy;
+    copy.resize(dwords);
+    // The last 64 KB found released and the view that could read it: its next blocks do not fault first (250 ms).
+    static thread_local uint32_t releasedPage = ~0u, releasedView = 0;
+    static thread_local ULONGLONG releasedSince = 0;
+    if (address >> 16 == releasedPage && GetTickCount64() - releasedSince < 250
+        && CopyGuestGuarded(copy.data(), GuestPtr<uint32_t>(releasedView | (address & 0x1FFFFFFFu)), dwords))
+        return copy.data();
+    if (CopyGuestGuarded(copy.data(), memory, dwords))
+        return copy.data();
+    uint32_t via = 0;
+    int how = CopyGuestReleased(copy.data(), address, dwords, &via);
+    if (!how && CopyGuestGuarded(copy.data(), memory, dwords))
+        how = 3; // (readable again meanwhile: another thread touched the watched page at the same moment)
+    if (how == 1)
+    {
+        releasedPage = address >> 16;
+        releasedView = via & 0xE0000000u;
+        releasedSince = GetTickCount64();
+    }
+    static std::atomic<uint32_t> told{ 0 };
+    if (told++ < 8)
+        Log("gpu: packet data at %08X (%u dwords): released memory, %s", address, dwords,
+            how == 1 ? "read through another view" : how == 2 ? "opened read-only for the copy" : how == 3 ? "read at the second try" : "not readable, left out");
+    return how ? copy.data() : nullptr;
+}
+
 void SubmitShaderLoad(ShaderType type, const uint32_t* microcodeBE, uint32_t dwords, uint32_t guestAddress)
 {
     if (seg::Enabled())
@@ -1008,20 +1056,20 @@ void WriteRegister(uint32_t index, uint32_t value)
 
 // Bulk register writes from big-endian guest data (constant loads, register runs): the
 // register file is big-endian too, so a run clear of the scratch registers is a copy.
-void WriteRegisters(uint32_t index, uint32_t source, uint32_t count)
+void WriteRegisters(uint32_t index, const uint32_t* source, uint32_t count)
 {
     const bool lut = index <= DC_LUT_30_COLOR && index + count > DC_LUT_RW_INDEX;
     if (!lut && (index + count <= SCRATCH_REG0 || index >= SCRATCH_REG0 + 8))
     {
-        memcpy(gpureg::LiveFile() + index * 4, GuestPtr<uint8_t>(source), size_t(count) * 4);
+        memcpy(gpureg::LiveFile() + index * 4, source, size_t(count) * 4);
         if (seg::g_open)
-            seg::Append(seg::kRegs, &index, 1, GuestPtr<uint32_t>(source), count);
+            seg::Append(seg::kRegs, &index, 1, source, count);
         if (work::Active())
-            work::LogRegs(index, GuestPtr<uint32_t>(source), count);
+            work::LogRegs(index, source, count);
         return;
     }
     for (uint32_t i = 0; i < count; i++)
-        WriteRegister(index + i, LoadBE32(source + i * 4));
+        WriteRegister(index + i, __builtin_bswap32(source[i]));
 }
 
 // (At namespace scope: a function-local static checks its initialisation guard on every packet.)
@@ -1046,7 +1094,7 @@ uint32_t ExecutePacket(uint32_t ptr)
             for (uint32_t i = 0; i < count; i++)
                 WriteRegister(base, LoadBE32(ptr + 4 + i * 4));
         else
-            WriteRegisters(base, ptr + 4, count);
+            WriteRegisters(base, GuestPtr<uint32_t>(ptr + 4), count);
         return 1 + count;
     }
     case 1: // type 1: two register writes
@@ -1415,7 +1463,7 @@ uint32_t ExecutePacket(uint32_t ptr)
             const uint32_t type = (arg(0) >> 16) & 0xFF;
             index = (arg(0) & 0x7FF) + (type < 5 ? bases[type] : 0);
         }
-        WriteRegisters(index, data + 4, count - 1);
+        WriteRegisters(index, GuestPtr<uint32_t>(data + 4), count - 1);
         break;
     }
     case 0x2F: // LOAD_ALU_CONSTANT: address, offset/type, size (dwords)
@@ -1425,7 +1473,8 @@ uint32_t ExecutePacket(uint32_t ptr)
         const uint32_t type = (arg(1) >> 16) & 0xFF;
         const uint32_t index = (arg(1) & 0x7FF) + (type < 5 ? bases[type] : 0);
         const uint32_t size = arg(2) & 0xFFF;
-        WriteRegisters(index, source, size);
+        if (const uint32_t* const constants = ReadPacketData(source, size)) // [deckconst]
+            WriteRegisters(index, constants, size);
         break;
     }
     case 0x27: // IM_LOAD: type|address, start/size
@@ -1440,10 +1489,7 @@ uint32_t ExecutePacket(uint32_t ptr)
         static thread_local std::vector<uint32_t> padded;
         // (also with REGPU_FORCE_COPY: the copy path leaves the released microcode page no-access on Windows too,
         // and the PC crashed reading BF3DF000 at the first intro, 30 Nov)
-        static const bool wine = [] {
-            HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-            return (nt && GetProcAddress(nt, "wine_get_version") != nullptr) || getenv("REGPU_FORCE_COPY") != nullptr;
-        }();
+        static const bool wine = ReleasedMemoryFaults();
         uint32_t ok = dwords;
         if (wine)
         {
@@ -1622,8 +1668,9 @@ void LookaheadBuffer(uint32_t address, uint32_t dwords, int depth, LookState& st
             const uint32_t type = (arg(1) >> 16) & 0xFF;
             const uint32_t index = (arg(1) & 0x7FF) + (type < 5 ? bases[type] : 0);
             const uint32_t size = arg(2) & 0xFFF;
-            for (uint32_t i = 0; i < size; i++)
-                ShadowWrite(index + i, LoadBE32(source + i * 4));
+            if (const uint32_t* const constants = ReadPacketData(source, size)) // [deckconst]
+                for (uint32_t i = 0; i < size; i++)
+                    ShadowWrite(index + i, __builtin_bswap32(constants[i]));
             break;
         }
         case 0x27:
@@ -1631,7 +1678,8 @@ void LookaheadBuffer(uint32_t address, uint32_t dwords, int depth, LookState& st
             const uint32_t addr = GpuPhysToGuest(arg(0) & ~3u);
             const uint32_t dwords2 = arg(1) & 0xFFFF;
             if (dwords2 && dwords2 <= 0x10000)
-                RendererPredictShader(arg(0) & 3, GuestPtr<uint32_t>(addr), dwords2);
+                if (const uint32_t* const code = ReadPacketData(addr, dwords2)) // [deckconst]
+                    RendererPredictShader(arg(0) & 3, code, dwords2);
             break;
         }
         case 0x2B:

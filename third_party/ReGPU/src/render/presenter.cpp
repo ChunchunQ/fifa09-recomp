@@ -128,7 +128,8 @@ ComPtr<IDXGIAdapter1> PickAdapter()
         char name[128] = {};
         WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
         const bool software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE;
-        const bool usable = !software && SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr));
+        // (a software adapter, WARP, only when REGPU_ADAPTER names it: tests)
+        const bool usable = (!software || int(i) == pick) && SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr));
         Log("presenter: adapter %u: %s (vendor %04X, %llu MB dedicated)%s", i, name, desc.VendorId,
             (unsigned long long)(desc.DedicatedVideoMemory >> 20), software ? ", software" : usable ? "" : ", no feature level 12.0");
         if (usable && !chosen && (pick < 0 || int(i) == pick))
@@ -646,6 +647,18 @@ ID3D12Device* RenderDevice()
 {
     EnsureDevice();
     return g_device.Get();
+}
+
+uint32_t PresenterAdapterVendor()
+{
+    EnsureDevice();
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (g_device && SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->EnumAdapterByLuid(g_device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) && SUCCEEDED(adapter->GetDesc1(&desc)))
+        return desc.VendorId;
+    return 0;
 }
 
 ID3D12CommandQueue* RenderQueue()

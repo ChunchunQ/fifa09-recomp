@@ -22,6 +22,7 @@
 
 // The settings the ReGPU glue (regpu/src/regpu_graphics_system.cpp) reads by name. Change them in fifa09.toml.
 REXCVAR_DEFINE_STRING(fifa09_render, "auto", "Fifa09", "Render resolution: auto, 720p, 1080p, 1440p or 4k");
+REXCVAR_DEFINE_STRING(fifa09_wide, "full", "Fifa09", "Screens wider than 16:9: full (the whole screen, a wider view) or 16:9 (between black bars)");
 REXCVAR_DEFINE_INT32(fifa09_msaa, 1, "Fifa09", "Anti-aliasing (MSAA) samples per pixel: 1 (off), 2, 4 or 8 (ReGPU)");
 REXCVAR_DEFINE_INT32(fifa09_frame_rate, 60, "Fifa09", "Frame rate limit: 30, 60, 120, 144, 165, 180 or 240");
 REXCVAR_DEFINE_BOOL(fifa09_vsync, true, "Fifa09", "VSync: the screen's refresh rate caps the frame rate");

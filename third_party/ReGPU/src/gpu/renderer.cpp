@@ -343,8 +343,23 @@ float IntegerTallScale(float passScale)
     return passScale * (fits ? up : std::floor(total + 1e-3f)) / total;
 }
 
+// [nativetall] REGPU_NATIVE_TALL=1 (live; off by default): tall passes at the console's own size, one host texel per guest texel. For a title that smooths its shadow maps in
+// the shader: 16 fetches a guest texel apart, weighted by frac(uv * 1024). On a map drawn larger the weights belong to another grid, and faces in close-ups get hatched shadows
+// (WC2010, EA's football games of 2009-2010) although the map is sharper. Depth-only draws and copies of depth only: a tall picture (WC2010's spectator atlas) keeps the
+// scale its smaller copies have.
+bool NativeTall()
+{
+    static LiveSwitch on("REGPU_NATIVE_TALL");
+    if (!on || BigPassSize() || PassHeight() <= kHeight)
+        return false;
+    const uint32_t mode = gpureg::Get(0x2208 /* RB_MODECONTROL */) & 7; // 5: depth only, 6: copy (RB_COPY_CONTROL's source 4: depth)
+    return mode == 5 || (mode == 6 && (gpureg::Get(0x2318 /* RB_COPY_CONTROL */) & 7) == 4);
+}
+
 float PassScale()
 {
+    if (NativeTall())
+        return float(kHeight) / (float(OutputHeight()) * g_sceneScale);
     // (Asked for every scaled coordinate: memoised on what it depends on.)
     struct Memo { uint32_t surface = ~0u, color = ~0u, generation = ~0u, tallInfo = ~0u, tallHeight = ~0u, output = ~0u; float scene = -1; float result = 1; };
     thread_local Memo memo;
@@ -357,8 +372,34 @@ float PassScale()
 }
 float ScaleY() { return float(OutputHeight()) / float(kHeight) * g_sceneScale * PassScale(); }
 float ScaleWide() { return float(OutputWidth()) / float(kWidth) * g_sceneScale * PassScale(); }
-bool WidePass() { return (gpureg::Get(0x2000 /* RB_SURFACE_INFO */) & 0x3FFF) == kWidth; }
+bool FullPitch() { return (gpureg::Get(0x2000 /* RB_SURFACE_INFO */) & 0x3FFF) == kWidth; }
+bool WidePass()
+{
+    if (FullPitch())
+        return true;
+    // [wide] a column of the MSAA scene (Config::wideTilePitch)
+    const uint32_t tile = GetSettings().wideTilePitch, surface = gpureg::Get(0x2000);
+    return tile && (surface & 0x3FFF) == tile && ((surface >> 16) & 3);
+}
 float ScaleX() { return WidePass() ? ScaleWide() : ScaleY(); }
+// [wide] A draw with a view of its own from the corner of a screen-wide surface: an image drawn for later use (WC2010's spectators, 1024x512 of 1280x720), not part of the picture. Its
+// contents are not kept at 16:9 in the middle of a wider output (the spectators left their cells: empty stands). REGPU_NO_WIDE_OWN_VIEW=1 (live): as before.
+bool OwnView()
+{
+    if ((gpureg::Get(0x2206 /* PA_CL_VTE_CNTL */) & 5) != 5) // x and y scale in use
+        return false;
+    const uint32_t tl = gpureg::Get(0x2081 /* PA_SC_WINDOW_SCISSOR_TL */), br = gpureg::Get(0x2082 /* PA_SC_WINDOW_SCISSOR_BR */);
+    if ((tl & 0x3FFF3FFF) || ((br & 0x3FFF) >= kWidth && ((br >> 16) & 0x3FFF) >= kHeight))
+        return false;
+    auto size = [](uint32_t i) {
+        const uint32_t v = gpureg::Get(i);
+        float f;
+        memcpy(&f, &v, sizeof(f));
+        return std::fabs(f) * 2.0f;
+    };
+    static LiveSwitch off("REGPU_NO_WIDE_OWN_VIEW");
+    return !off && (size(0x210F /* PA_CL_VPORT_XSCALE */) < float(kWidth) - 2.0f || size(0x2111 /* PA_CL_VPORT_YSCALE */) < float(kHeight) - 2.0f);
+}
 LONG HostX(LONG v) { return LONG(std::lround(double(v) * ScaleX())); }
 LONG HostY(LONG v) { return LONG(std::lround(double(v) * ScaleY())); }
 D3D12_RECT ToHost(const D3D12_RECT& r)
@@ -2349,8 +2390,14 @@ void ApplyOutputSize()
         return;
     Settings& st = GetSettings();
     const uint32_t w = uint32_t(request >> 32), h = uint32_t(request);
+    // [wide] The same size with another forced aspect (Config::aspectW / aspectH, 16:9 between bars on a 21:9 screen) is a new picture size too.
     if (w == st.width && h == st.height)
-        return;
+    {
+        uint32_t rw = 0, rh = 0;
+        RenderSize(rw, rh);
+        if (rw == OutputWidth() && rh == OutputHeight())
+            return;
+    }
     WaitGpuIdle();
     st.width = w;
     st.height = h;
@@ -8433,7 +8480,7 @@ void UpscaleScene(uint32_t base)
 }
 
 // Copies the render target resolved to `base` into guest memory, tiled, for the title to read.
-void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_t info);
+void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_t info, bool point);
 void QueueDeferredWriteback(uint32_t base, uint32_t width, uint32_t height, uint32_t info, bool depth, const D3D12_RECT& rect,
     const regpu::Writeback& request);
 
@@ -8941,7 +8988,7 @@ void Resolve()
         // Any destination format the copy can write (from the FM4 port; 8888 only before).
         const bool anyFormat = destFormat == 6 || !g_writeback8888Only;
         if (request.mode == regpu::Writeback::Mode::Now && !depth && anyFormat)
-            WriteResolveToGuest(base, width, height, info);
+            WriteResolveToGuest(base, width, height, info, request.point);
         else if (request.mode == regpu::Writeback::Mode::Deferred && (depth || anyFormat))
             QueueDeferredWriteback(base, width, height, info, depth, imageRect, request);
     }
@@ -10132,7 +10179,7 @@ struct DeferredWriteback
     UINT pitch = 0, hostW = 0, hostH = 0;
     DXGI_FORMAT hostFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
     uint32_t base = 0, width = 0, height = 0, info = 0, x0 = 0, x1 = 0, y0 = 0, y1 = 0;
-    bool depth = false;
+    bool depth = false, point = false;
     // Fence-ordered write-back (FenceWritebacks): generation << 2 | state (0 waiting, 1 being written,
     // 2 written); the generation changes each time the entry is reused, so a late claim cannot take
     // the next use's entry.
@@ -10184,9 +10231,9 @@ uint32_t EncodeDepth20e4(float v)
 // a D24FS8 copy: 32-bit words, the 20e4 float depth in the top 24 bits. (From the FM4 port: 8888
 // only before, and the top-left texel of each scaled pixel.)
 void WriteResolvePixels(const uint8_t* pixels, UINT pitch, DXGI_FORMAT hostFormat, UINT hostW, UINT hostH, uint32_t base, uint32_t width,
-    uint32_t info, bool depth, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
+    uint32_t info, bool depth, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, bool pointRequested)
 {
-    static LiveSwitch pointColor("REGPU_WRITEBACK_POINT");
+    static LiveSwitch pointColor("REGPU_WRITEBACK_POINT"), noPointRequests("REGPU_NO_WRITEBACK_POINT_REQUESTS");
     const uint32_t endian = info & 7, destFormat = depth ? 6 : (info >> 7) & 0x3F;
     const bool swapRB = !depth && ((info >> 24) & 1);
     uint32_t log2Bytes = 2;
@@ -10194,7 +10241,7 @@ void WriteResolvePixels(const uint8_t* pixels, UINT pitch, DXGI_FORMAT hostForma
         return;
     const uint32_t bytes = 1u << log2Bytes, pitchTexels = (width + 31) & ~31u;
     const UINT hostBpp = hostFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
-    const bool point = depth || pointColor;
+    const bool point = depth || pointColor || (pointRequested && !noPointRequests); // [wbpoint]
     uint8_t* guest = GuestPtr<uint8_t>(GpuPhysToGuest(base));
     // The host texels [first, last) that game pixel i of n covers when the n pixels span `host`
     // texels: at least one, and only the one at its centre when point sampling.
@@ -10264,7 +10311,7 @@ bool ClaimAndWrite(DeferredWriteback& w, uint64_t generation)
     const uint8_t* pixels = nullptr;
     if (SUCCEEDED(w.buffer->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&pixels)))) && pixels)
     {
-        WriteResolvePixels(pixels, w.pitch, w.hostFormat, w.hostW, w.hostH, w.base, w.width, w.info, w.depth, w.x0, w.x1, w.y0, w.y1);
+        WriteResolvePixels(pixels, w.pitch, w.hostFormat, w.hostW, w.hostH, w.base, w.width, w.info, w.depth, w.x0, w.x1, w.y0, w.y1, w.point);
         const D3D12_RANGE none{ 0, 0 };
         w.buffer->Unmap(0, &none);
     }
@@ -10343,6 +10390,7 @@ void QueueDeferredWriteback(uint32_t base, uint32_t width, uint32_t height, uint
     w.height = height;
     w.info = info;
     w.depth = depth;
+    w.point = request.point;
     w.x0 = x0, w.x1 = x1, w.y0 = y0, w.y1 = y1;
 }
 
@@ -10400,7 +10448,7 @@ uint64_t FenceSubmitImpl()
     return lastValue;
 }
 
-void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_t info)
+void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_t info, bool point)
 {
     const auto it = g_r.resolved.find(base);
     if (it == g_r.resolved.end() || !it->second.resource || !width || !height ||
@@ -10438,7 +10486,7 @@ void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_
     buffer->Map(0, nullptr, reinterpret_cast<void**>(&pixels));
     if (!pixels)
         return;
-    WriteResolvePixels(pixels, pitch, r.format, r.hostWidth, r.hostHeight, base, width, info, false, 0, width, 0, height);
+    WriteResolvePixels(pixels, pitch, r.format, r.hostWidth, r.hostHeight, base, width, info, false, 0, width, 0, height, point);
     buffer->Unmap(0, nullptr);
     NoteResolvedMemory(base, r); // our own write: not a reuse of the memory
     Log("resolve: wrote %ux%u back to guest memory at %08X (format %u, endian %u, swap %u)", width, height, base, (info >> 7) & 0x3F, info & 7,
@@ -11938,13 +11986,21 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // for REGPU_WIDE_FOV < 100 remains; otherwise the view is narrowed here (Hor+ without the
     // game's culling knowing).
     {
-        const float wide = WidePass() ? OutputWide() : 1.0f;
-        const float extent = WidePass() ? ViewExtent() : 1.0f;
-        const bool gameWidened = g_gameWidescreen.load(std::memory_order_relaxed);
+        const bool widePass = WidePass() && OutputWide() > 1.0f && !OwnView();
+        const float wide = widePass ? OutputWide() : 1.0f;
+        const float extent = widePass ? ViewExtent() : 1.0f;
+        bool gameWidened = g_gameWidescreen.load(std::memory_order_relaxed);
+        // [wide] the HUD in 3D with a 16:9 camera of its own (Host::wideHud)
+        if (gameWidened && wide > 1.0f && regpu::GetHost().wideHud && FullPitch() && !((gpureg::Get(RB_SURFACE_INFO) >> 16) & 3) &&
+            // no depth test, or one that always passes (EA's 2008 football menus leave it on that way)
+            (!(gpureg::Get(0x2200 /* RB_DEPTHCONTROL */) & 2) || ((gpureg::Get(0x2200) >> 4) & 7) == 7) && regpu::GetHost().wideHud(C().vsHash, C().psHash))
+            gameWidened = false;
         vc->vwide[0] = gameWidened ? 1.0f : 1.0f / extent;
         vc->vwide[1] = wide / extent;
         LiveSwitch &noSqueeze = g_sw_REGPU_NO_HUD_SQUEEZE; // A/B: 2D stretched with the view
         vc->vwide[2] = noSqueeze ? 1.0f : 1.0f / wide;
+        if (wide > 1.0f && regpu::GetHost().wideFlat && g_gameWidescreen.load(std::memory_order_relaxed) && regpu::GetHost().wideFlat(C().vsHash, C().psHash)) // [wide]
+            vc->vwide[2] = 1.0f;
         vc->vwide[3] = 1; // set after the textures are bound (below)
     }
     if (!vs.info.vertexFetchLayout.empty())
@@ -11952,7 +12008,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     vc->info[0] = uint32_t(listOffset);
     vc->info[1] = (initiator & 0x3F) == 1 ? 2 : 0;
     vc->vdepth[0] = PolygonOffsetDepth();
-    vc->vdepth[1] = vc->vdepth[2] = vc->vdepth[3] = 0;
+    vc->vdepth[1] = 256.0f, vc->vdepth[2] = 65536.0f, vc->vdepth[3] = 0; // (y, z: factors of the byte swap for Intel, [intelswap])
     // Viewport transform in the vertex shader (see hlsl.cpp).
     vc->vscale[0] = RegFloat(PA_CL_VPORT_XSCALE);
     vc->vscale[1] = RegFloat(PA_CL_VPORT_YSCALE);
@@ -12475,7 +12531,18 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         if (LiveSwitch &traceColumns = g_sw_REGPU_TRACE_COLUMN_TILES; traceColumns) // [pes2009]
             ColumnTraceDraw(offsetReg, scissorIn, scissor, (full ? 4u : 0u) | (shiftX != 0 ? 8u : 0u) | (shiftY != 0 ? 16u : 0u), g_tile.originX);
     }
-    const D3D12_VIEWPORT vp{ shiftX * ScaleX(), shiftY * ScaleY(), float(PassWidth()) * ScaleX(), float(PassHeight()) * ScaleY(), 0, 1 };
+    D3D12_VIEWPORT vp{ shiftX * ScaleX(), shiftY * ScaleY(), float(PassWidth()) * ScaleX(), float(PassHeight()) * ScaleY(), 0, 1 };
+    // [onepixel] A draw into a single guest pixel (a pick: what is under the cursor) is one sample at that pixel's centre on the
+    // console. Scaled by an even factor no host texel lies there: the texel a point write-back takes (Writeback::point) was a
+    // quarter pixel off, across a border from what the console reads. Move the picture so that texel samples the centre.
+    // REGPU_NO_ONE_PIXEL_CENTRE=1 (live): unmoved, as before.
+    if (scissor.right - scissor.left == 1 && scissor.bottom - scissor.top == 1)
+        if (static LiveSwitch noOnePixel("REGPU_NO_ONE_PIXEL_CENTRE"); !noOnePixel)
+        {
+            const auto move = [](float scale) { return std::floor(scale / 2) + 0.5f - scale / 2; };
+            vp.TopLeftX += move(ScaleX());
+            vp.TopLeftY += move(ScaleY());
+        }
     if (scissor.right <= scissor.left || scissor.bottom <= scissor.top)
     {
         TraceSkip("empty scissor", initiator);
@@ -12519,7 +12586,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // A scissor narrower than the screen in a wide pass clips 2D content (a minimap),
     // which the vertex shader keeps in the centred 16:9 area: map it the same way. Not for
     // screen layers (post-processing done in halves would leave a seam).
-    if (WidePass() && ScaleWide() != ScaleY() && !g_drawSamplesResolve && (scissor.left > 0 || scissor.right < LONG(kWidth)))
+    if (FullPitch() && ScaleWide() != ScaleY() && !g_drawSamplesResolve && !OwnView() && (scissor.left > 0 || scissor.right < LONG(kWidth)))
     {
         const double centre = kWidth * ScaleWide() / 2.0, s = ScaleY();
         hostScissor.left = LONG(std::lround(centre + (scissor.left - double(kWidth) / 2) * s));

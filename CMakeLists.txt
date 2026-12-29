@@ -28,6 +28,7 @@ set(FIFA09_SOURCES
     src/fifa09_names.cpp
     src/fifa09_usbcam.cpp
     src/fifa09_waits.cpp
+    src/fifa09_wide.cpp
     # XMA decoder with Xenia Canary's state machine (menu sounds were distorted): fifa07-recomp, BSD (Xenia / ReXGlue)
     src/xma_fix/factory.cpp
     src/xma_fix/xma_context.cpp

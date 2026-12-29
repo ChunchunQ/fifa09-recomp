@@ -298,13 +298,31 @@ void ApplyTextureFiltering()
 // 16:9) instead of the swap chain stretching it to 16:10 ("the picture looks squeezed from the
 // sides"). 16:9 and wider windows keep the size asked for.
 HWND g_fit_window = nullptr;
+uint32_t g_base_height = 0; // the resolution's height at the start, before the window's shape
 void FitToWindow(uint32_t& w, uint32_t& h)
 {
     RECT c{};
     if (!g_fit_window || !GetClientRect(g_fit_window, &c) || c.right <= 0 || c.bottom <= 0 || !w || !h)
         return;
     const uint64_t cw = uint64_t(c.right), ch = uint64_t(c.bottom);
-    if (cw * 9 >= ch * 16) // 16:9 or wider
+    // [wide] Wider than 16:9 (21:9, 32:9: the swap chain stretched the 16:9 picture over it): as wide as the window's shape needs. ReGPU then draws a wider view with
+    // the menus and the score at 16:9 in the middle, or, with the setting on 16:9, the 16:9 picture between bars (Config::aspectW). A hair off 16:9 (a maximised window) stays.
+    regpu::Config& config = regpu::GetConfig();
+    config.aspectW = config.aspectH = 0;
+    if (cw * 900 > ch * 1624)
+    {
+        std::string v = rex::cvar::GetFlagByName("fifa09_wide");
+        const uint32_t base = w;
+        w = uint32_t(uint64_t(h) * cw / ch + 1) & ~1u;
+        if (v.find("16:9") != std::string::npos)
+            config.aspectW = 16, config.aspectH = 9;
+        else if (cw * 9 > ch * 32)
+            config.aspectW = 32, config.aspectH = 9;
+        REXLOG_INFO("glue2gpu: the window is {}x{} (wider than 16:9): output {}x{} instead of {} wide, {}", c.right, c.bottom, w, h, base,
+                    config.aspectW == 16 ? "16:9 between bars" : "the whole width");
+        return;
+    }
+    if (cw * 9 >= ch * 16) // 16:9
         return;
     const uint32_t tall = uint32_t(uint64_t(w) * ch / cw) & ~1u;
     if (tall > h)
@@ -343,16 +361,36 @@ void ApplyLiveRender()
             REXLOG_INFO("glue2gpu: anti-aliasing {} (live)", msaa);
         }
     }
-    const std::string render = unquoted(rex::cvar::GetFlagByName("fifa09_render"));
+    std::string render = unquoted(rex::cvar::GetFlagByName("fifa09_render"));
+    const std::string preset = render;
+    // [wide] The window's shape and the "Wide screen" row count too: from a window to fullscreen the picture was stretched until the next start. Taken when the
+    // window has kept its size for half a second (not while it is dragged).
+    {
+        static LONG cw = 0, ch = 0, usedW = 0, usedH = 0;
+        static ULONGLONG since = 0;
+        RECT c{};
+        if (g_fit_window && !IsIconic(g_fit_window) && GetClientRect(g_fit_window, &c) && c.right > 0 && c.bottom > 0)
+        {
+            if (c.right != cw || c.bottom != ch)
+                cw = c.right, ch = c.bottom, since = GetTickCount64();
+            if (!usedW || GetTickCount64() - since > 500)
+                usedW = cw, usedH = ch;
+        }
+        render += "|" + std::to_string(usedW) + "x" + std::to_string(usedH) + "|" + unquoted(rex::cvar::GetFlagByName("fifa09_wide"));
+    }
     if (render != lastRender)
     {
-        const bool first = lastRender == "\x01";
+        // (the window can have changed between the start and the first picture; the same size does nothing. A size given for a test stays.)
+        static const char* given = std::getenv("GLUE2GPU_RES");
+        const bool first = lastRender == "\x01" && given && std::string(given) != "1920x1080";
         lastRender = render;
+        render = preset;
         uint32_t w = 0, h = 0;
         if (render == "720p") { w = 1280; h = 720; }
         else if (render == "1080p") { w = 1920; h = 1080; }
         else if (render == "1440p") { w = 2560; h = 1440; }
         else if (render == "4k") { w = 3840; h = 2160; }
+        else { h = g_base_height; w = h * 16 / 9; } // (auto)
         if (!first && w)
         {
             FitToWindow(w, h);
@@ -361,8 +399,21 @@ void ApplyLiveRender()
         }
     }
 }
+// [wide] How much wider than 16:9 the picture is (1 on a 16:9 screen), and when the match's camera last asked: it draws that wide itself then (src/fifa09_wide.cpp), and
+// ReGPU leaves its view alone. Everything else in 3D ReGPU widens.
+std::atomic<float> g_wide{ 1.0f };
+std::atomic<uint64_t> g_wide_asked{ 0 };
+void ApplyWide()
+{
+    uint32_t w = 0, h = 0;
+    regpu::GetConfig().RenderSize(w, h);
+    g_wide.store(h && w * 900ull > h * 1624ull ? float(w) * 9.0f / (float(h) * 16.0f) : 1.0f, std::memory_order_relaxed);
+    const uint64_t asked = g_wide_asked.load(std::memory_order_relaxed);
+    regpu::SetGameWidescreen(asked && GetTickCount64() - asked < 250);
+}
 void PresentOverlayFifa(void* queue, void* back_buffer)
 {
+    ApplyWide();
     ApplyUpscalerSetting();
     ApplyFrameRateSetting();   // [euro2008]
     ApplyTextureFiltering();
@@ -409,6 +460,13 @@ void ReGpuGraphicsSystem::FillHost()
     host.bootScreen = FifaBootScreen;
     // DLSS 5 NR on the graded picture: 2746c5bc... or 5a8a2485... is the last full-screen step (bloom, colour cube, vignette), before the HUD
     host.neuralAfterDraw = [](uint64_t, uint64_t ps) { return ps == 0x2746c5bc8f08f301ull || ps == 0x5a8a2485430c3a30ull; };
+    // [wide] the menus, the score and the names: fills, pictures, letters
+    host.wideHud = [](uint64_t vs, uint64_t) { return vs == 0xc8d8fe9212aec12cull || vs == 0xf7cea1cddd6b21e8ull || vs == 0xf40b5d508ebf5126ull; };
+    host.wideFlat = [](uint64_t vs, uint64_t) { return Fifa09IsMark(vs); };
+    host.onDraw = [](uint64_t vs, uint64_t, uint32_t, uint32_t, const float (*)[4], float user[4][4]) {
+        const float by = g_wide.load(std::memory_order_relaxed);
+        if (by > 1.0f && Fifa09IsMark(vs)) user[0][0] = 1.0f / by;
+    };
     host.rewriteShader = Fifa09RewriteShader; // the stadium screens without stripes (fifa09_shader_fixes.cpp)
     FifaBootArtStart();
 }
@@ -446,9 +504,11 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* di
         if (auto* runtime = rex::Runtime::instance(); runtime && runtime->display_window())
             config.hostWindow = runtime->display_window()->GetNativeWindowHandle();
     g_fit_window = HWND(config.hostWindow);
+    config.wideTilePitch = 640;     // [wide] the scene is drawn in MSAA columns of 640
+    g_base_height = config.height;
     if (RECT c{}; g_fit_window && GetClientRect(g_fit_window, &c))
         REXLOG_INFO("glue2gpu: the game window is {}x{}", c.right, c.bottom);
-    if (!std::getenv("GLUE2GPU_RES"))
+    if (const char* res = std::getenv("GLUE2GPU_RES"); !res || std::string(res) == "1920x1080") // [wide] (1080p is given that way: it fits the window like the others)
         FitToWindow(config.width, config.height);
     if (cacheRoot_.empty())
         if (const std::string root = rex::cvar::GetFlagByName("cache_root"); !root.empty())
@@ -605,6 +665,13 @@ void ReGpuGraphicsSystem::Shutdown()
     regpu::SaveCaches();
 }
 }  // namespace glue2gpu
+
+// [wide] for the match camera's hook (src/fifa09_wide.cpp)
+extern "C" __declspec(dllexport) float port_regpu_game_wide()
+{
+    glue2gpu::g_wide_asked.store(GetTickCount64(), std::memory_order_relaxed);
+    return glue2gpu::g_wide.load(std::memory_order_relaxed);
+}
 
 // [fencewait] for the port's hook in the game's fence wait loop (src/fifa09_waits.cpp, GRAPHICS.md 60)
 extern "C" __declspec(dllexport) void port_regpu_wait_write(const volatile uint32_t* word, uint32_t raw, uint32_t ms)

@@ -3,6 +3,8 @@
 #include <cmath>
 #include "gpu/hlsl.h"
 #include "live_switch.h"
+#include "log.h"
+#include "render/presenter.h"
 
 #include <cstdio>
 
@@ -71,8 +73,28 @@ struct VSOut
     float2 pcoord : TEXCOORD16; // point sprite coordinate
 };
 
+// [intelswap] Intel's Direct3D driver (UHD Graphics, Arc; December 2026) draws the plain form below wrong: its compiler
+// finds the byte swap in it, however the shifts and masks are written, makes one instruction of it, and the result's low
+// half then comes from the value's low half instead of its high one. Letters stand a few pixels off, blue turns red, 3D scenes
+// fall apart (Euro 2008, NASCAR 09; drawn the same here with that mistake put in by hand).
+// Written as a sum of products with factors the compiler cannot know (vdepth.yz = 256, 65536) it stays what it says.
+#ifdef REGPU_SAFE_SWAP
+uint SwapHalf(uint v) { return (v & 0xFFu) * uint(vdepth.y) + ((v >> 8) & 0xFFu); }
+#endif
+
 uint Swap(uint v, uint e)
 {
+#ifdef REGPU_SAFE_SWAP
+    const uint k8 = uint(vdepth.y), k16 = uint(vdepth.z);
+    const uint low = (v & 0xFFu) * k8 + ((v >> 8) & 0xFFu), high = ((v >> 16) & 0xFFu) * k8 + (v >> 24); // each half's bytes swapped
+    if (e == 1) return high * k16 + low;
+    if (e == 2) return low * k16 + high;
+    if (e == 3) return (v & 0xFFFFu) * k16 + (v >> 16);
+    return v;
+#endif
+#ifdef REGPU_TEST_SWAP // tests: Intel's mistake on any card (REGPU_TEST_SWAP=1): the low half read where the high one is meant
+    if (e == 2) return (v << 24) | ((v << 8) & 0xFF0000u) | (v & 0xFFFFu);
+#endif
     if (e == 1) return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
     if (e == 2) return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
     if (e == 3) return (v << 16) | (v >> 16);
@@ -1297,10 +1319,24 @@ std::string Preamble()
 {
     // [pointround] PES 2009's full-screen passes sample a quarter of a guest pixel off the centre: at twice the console's size that is the border
     // of two texels, and the picture came out in blocks of two pixels. REGPU_NO_POINT_ROUNDING=1 (at the start): without.
-    static const std::string h = (getenv("REGPU_NO_POINT_ROUNDING") ? std::string("#define REGPU_NO_POINT_ROUNDING\n") : std::string()) + kPreamble;
+    static const std::string h = (getenv("REGPU_NO_POINT_ROUNDING") ? std::string("#define REGPU_NO_POINT_ROUNDING\n") : std::string()) +
+        (SafeSwap() ? "#define REGPU_SAFE_SWAP\n" : "") + (getenv("REGPU_TEST_SWAP") ? "#define REGPU_TEST_SWAP\n" : "") + kPreamble;
     return LeanFetch() ? h + kLeanFetch : h;
 }
 } // namespace
+
+// [intelswap] On for Intel cards. REGPU_SAFE_SWAP=1 / 0 (at the start): on / off on any card. Read at the first translation.
+bool SafeSwap()
+{
+    static const bool safe = [] {
+        const char* v = getenv("REGPU_SAFE_SWAP");
+        const bool on = v && *v ? atoi(v) != 0 : PresenterAdapterVendor() == 0x8086;
+        if (on)
+            Log("shaders: byte swaps written for Intel's compiler (REGPU_SAFE_SWAP=0: as on other cards)");
+        return on;
+    }();
+    return safe;
+}
 
 // Read at first use (the renderer's root signature), not at load: a port may set it before Start.
 bool LeanFetch()
@@ -1560,14 +1596,17 @@ TranslatedShader TranslateShader(const Shader& shader)
              "        if (vte.y & 8u)\n            e = i;\n"
              "        else if (vte.y & 4u)\n        {\n"
              "            e = gphys.Load(vte.z + i * 4u);\n"
-             "            if (endian == 2u) e = (e >> 24) | ((e >> 8) & 0xFF00u) | ((e << 8) & 0xFF0000u) | (e << 24);\n"
-             "            else if (endian == 1u) e = ((e & 0x00FF00FFu) << 8) | ((e >> 8) & 0x00FF00FFu);\n"
+             "            if (endian == 1u || endian == 2u) e = Swap(e, endian);\n"
              "        }\n"
              "        else\n        {\n"
              "            uint a = vte.z + i * 2u;\n"
              "            uint w = gphys.Load(a & ~3u);\n"
              "            e = (a & 2u) ? (w >> 16) : (w & 0xFFFFu);\n"
+             "#ifdef REGPU_SAFE_SWAP\n"
+             "            if (endian == 1u || endian == 2u) e = SwapHalf(e);\n"
+             "#else\n"
              "            if (endian == 1u || endian == 2u) e = ((e & 0xFFu) << 8) | (e >> 8);\n"
+             "#endif\n"
              "        }\n"
              "        e += vte.w;\n"
              "    }\n"

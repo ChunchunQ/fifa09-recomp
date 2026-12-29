@@ -27,6 +27,8 @@ struct ID3D12Resource;
 
 // Shared D3D12 device and queue (created on first use, also when headless).
 ID3D12Device* RenderDevice();
+// PCI vendor of the card the device is on (0x8086 Intel), 0 when unknown.
+uint32_t PresenterAdapterVendor();
 ID3D12CommandQueue* RenderQueue();
 // Records copying src (COPY_SOURCE, RGBA8 at RenderSize()) into the current back
 // buffer; returns false when there is no window. Call PresenterPresent()

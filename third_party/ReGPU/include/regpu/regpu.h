@@ -18,6 +18,9 @@ struct Config
 {
     uint32_t width = 1280, height = 720; // output resolution
     uint32_t aspectW = 0, aspectH = 0;   // forced aspect ratio (0 = from the resolution)
+    // [wide] Outputs wider than 16:9 only, set by the port at start: the scene is drawn in MSAA columns side by side of this surface pitch (640: two 1280x720 halves). They are parts of the full-width picture and are drawn at its
+    // width; 0 (not told): at 16:9 and stretched by the title's next pass, which is softer and gives the upscalers a wrong size.
+    uint32_t wideTilePitch = 0;
     bool fullscreen = false;             // borderless fullscreen on the primary display
     bool vsync = true;
     uint32_t maxFps = 60;                // frame cap
@@ -94,6 +97,10 @@ struct Writeback
     Mode mode = Mode::None;
     // Deferred only: the part of the image to write (game pixels); the default is all of it.
     uint32_t x0 = 0, y0 = 0, x1 = ~0u, y1 = ~0u;
+    // [wbpoint] The image holds numbers, not a picture (an id per pixel, read back to pick what is under a cursor): each
+    // game pixel is the host texel at its centre. Off: the average of the texels it covers above 1x, which for two ids
+    // side by side is a third one. REGPU_NO_WRITEBACK_POINT_REQUESTS=1 (live): the average, as before.
+    bool point = false;
 };
 
 // A finished picture, as handed to Host::presentImage.
@@ -180,6 +187,12 @@ struct Host
     // to change faces (FIFA 08: a rectangle list; PES 2009: a fan). Compare hashes only: it is asked for every draw after the
     // scene while NR is on. REGPU_NO_NR_LATE=1 (live): off.
     bool (*neuralAfterDraw)(uint64_t vs, uint64_t ps) = nullptr;
+    // [wide] Optional: true for a draw of the HUD in 3D, with a 16:9 camera of its own: it is kept at 16:9 on wider outputs while SetGameWidescreen is on. Asked (from several
+    // threads, not in order: decide by the hashes alone) for draws without a depth test into the full-width 1x picture; effects on the world can be among them (shadow masks).
+    bool (*wideHud)(uint64_t vs, uint64_t ps) = nullptr;
+    // [wide] Optional: true for a 2D draw the port has laid out for the whole width itself (marks over the players, placed with the widened camera): it is not moved into the
+    // 16:9 middle. Asked while SetGameWidescreen is on, from several threads; DrawRegister works in it.
+    bool (*wideFlat)(uint64_t vs, uint64_t ps) = nullptr;
     // Optional: each frame the game finishes (VdSwap), on the renderer's thread.
     void (*onSwap)(uint64_t frame) = nullptr;
     // Optional: the host presents. ReGPU then opens no window and no swap chain, and calls this instead of
