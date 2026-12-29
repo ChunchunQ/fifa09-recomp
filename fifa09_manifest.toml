@@ -1,0 +1,19 @@
+# FIFA 09 (Xbox 360, Europe, English, Title ID 4541085B) -> PC, ReXGlue static recompilation.
+# Codegen: codegen.bat (rexglue.exe from .\sdk).
+
+# Register options, the safe subset: no hook of ours reads these registers.
+ctr_as_local = true
+xer_as_local = true
+cr_as_local = true
+reserved_as_local = true
+skip_msr = true
+
+[project]
+name = "fifa09"
+sdk_version = "0.10.0"
+game_root = "assets"
+
+[entrypoint]
+file_path = "assets/default.xex"
+out_directory_path = "generated/default"
+includes = ["config/functions.toml", "config/gap_funcs.toml", "config/rexcrt.toml", "config/memory_hooks.toml", "config/fifa09_overrides.toml"]

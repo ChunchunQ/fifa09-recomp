@@ -1,0 +1,44 @@
+# FIFA 09: guards for the game's own heaps, src/fifa09_memory.cpp.
+
+# RenderWare heap (sub_8235D818): the first chunk of the unsorted list, after "lwz r10, 8(r4)".
+[[midasm_hook]]
+name = "HeapListGuard"
+address = 0x8235D9A8
+registers = ["r4", "r10", "r29", "r30"]
+
+# memoryfw.ini is loaded, not parsed yet.
+[[midasm_hook]]
+name = "MemoryIniHook"
+address = 0x82314020
+registers = ["r1", "r31"]
+
+# The font library's allocator (sub_82425CD0) and its free (sub_82425C78).
+[[midasm_hook]]
+name = "FontAllocHook"
+address = 0x82425D50
+registers = ["r1", "r31"]
+
+[[midasm_hook]]
+name = "FontFreeHook"
+address = 0x82425CAC
+registers = ["r31"]
+jump_address_on_true = 0x82425CB8
+
+# Font size scale (sub_829211B8) with no font object.
+[[midasm_hook]]
+name = "FontScaleHook"
+address = 0x829211C4
+registers = ["r3"]
+jump_address_on_true = 0x82921260
+
+# The menu library's allocator (sub_824258F8) and its free (sub_82425830).
+[[midasm_hook]]
+name = "MenuAllocHook"
+address = 0x82425964
+registers = ["r3", "r1"]
+
+[[midasm_hook]]
+name = "MenuFreeHook"
+address = 0x82425864
+registers = ["r3"]
+jump_address_on_true = 0x82425878

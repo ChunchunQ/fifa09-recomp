@@ -1,27 +1,63 @@
-# Building from source
+# Building
 
-The code written for the FIFA 09 PC port. MIT licensed (see [LICENSE](LICENSE)).
+Windows 10 / 11, x64. Everything below runs from the repository folder.
 
-| Folder | What |
-|---|---|
-| `game/` | The port project: app code, crash handler, achievements, online hooks (`src/online_hooks.h`, `config/online_hooks.toml`), CMake files, codegen manifest |
-| `launcher/` | WPF launcher (.NET 8): settings, NOBK.Online sign-in, achievements, self-update |
-| `patches/` | Patches for the ReXGlue SDK (online services, P2P, input, FSR, build fixes) |
-| `tools/` | Build and packaging scripts, `.big` / RefPack / Xbox 360 texture tools, reverse-engineering helpers |
+## 1. Tools
+- Visual Studio 2022 or newer with **Desktop development with C++** and **C++ Clang tools for Windows** (clang-cl / clang++),
+  Windows SDK **10.0.26100.0**.
+- CMake 3.25 or newer and Ninja (both come with Visual Studio; or install them and put them on `PATH`).
+- Python 3 as `py` (ReGPU embeds its compute shaders with it).
+- Git.
 
-Not included: the game, and the C++ the SDK generates from it (`generated/`). Both come from your own copy.
+## 2. The ReXGlue SDK
+The port is built against the ReXGlue SDK at commit **`bd833a2`** ("feat(codegen): add sync fences ..."):
 
-## Building
+```bat
+git clone https://github.com/rexglue/rexglue-sdk.git third_party\rexglue-sdk
+git -C third_party\rexglue-sdk checkout bd833a2
+git -C third_party\rexglue-sdk submodule update --init --recursive
+build_sdk.bat
+```
 
-Needs Windows, Visual Studio 2022 with Clang (clang-cl), CMake, Ninja, the .NET 8 SDK and your own FIFA 09 Xbox 360 files.
+`build_sdk.bat` builds it (Release, clang, Vulkan on) and installs it into `.\sdk` (log `build_sdk.log`; it takes a
+while the first time).
 
-1. Clone [rexglue-sdk](https://github.com/rexglue/rexglue-sdk) next to this repo, check out `d79d3ac` and apply the one SDK patch:
-   `tools\apply-patches.ps1 -Sdk <path to rexglue-sdk> nobk-sdk-1.3.0.patch` (it rebuilds the SDK).
-   `patches\history\` holds the older step-by-step patches for reference; they are already part of it.
-2. Put your game files in `game\assets\` (`default.xex` must match the SHA-256 in the main README).
-3. Generate the recompiled code: `tools\regen.ps1` (uses `fifa09_manifest.toml`, `fifa09_overrides.toml` and `config\*.toml`).
-4. Build the game with the CMake presets (`CMakePresets.json`), and the launcher with `dotnet build launcher -c Release`.
-5. `tools\package.ps1` puts game, launcher and runtime files together in `out\package\FIFA09-PC`.
+## 3. Your game's executable
+Copy `default.xex` from your own game (the root of the disc, or the folder you extracted it to) into `assets\`:
 
-The scripts default to `%USERPROFILE%\Desktop\rexglue-sdk`; pass `-Sdk` to use another path.
-The online hooks talk to the NOBK.Online servers; the server code is not part of this repo.
+```
+assets\default.xex
+```
+
+This source is made for the European English / Swedish / Norwegian / Danish disc: SHA-256 of its `default.xex`
+`A6BD02A6A8B15DA801CC05B33BAFA24CD7B1140938BB43FCAEBB30521F37F86B` (`Get-FileHash assets\default.xex`). The ready build takes the other discs too.
+
+From a disc image you can extract the files with `py tools\py\xiso_extract.py <image.iso> Game`.
+Nothing in `assets\`, `Game\` or `generated\` may ever be committed (`.gitignore`).
+
+## 4. Codegen and the game
+```bat
+codegen.bat
+build_game.bat
+```
+`codegen.bat` recompiles `assets\default.xex` into `generated\` (and applies `tools\windows\fix_vpkd3d.ps1`);
+`build_game.bat` builds `out\build\win-amd64-release\fifa09.exe`.
+
+## 5. The renderer (ReGPU on Direct3D 12)
+`build_regpu.bat` builds `rexgpu-regpu.dll` from `regpu\` + `third_party\ReGPU` and copies it beside the exe. It needs:
+- `third_party\dxc\bin\x64\dxc.exe`, `dxcompiler.dll`, `dxil.dll`: Microsoft's DirectXShaderCompiler release
+  (github.com/microsoft/DirectXShaderCompiler, releases, `dxc_*.zip`, extracted into `third_party\dxc`).
+- `third_party\FidelityFX\Kits\FidelityFX`: AMD FidelityFX SDK (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK,
+  FSR 1 headers).
+- Optional, NVIDIA DLSS / DLAA / DLSS 5: NVIDIA's DLSS SDK (github.com/NVIDIA/DLSS) in `third_party\dlss` (`include\nvsdk_ngx.h`,
+  `lib\...`), together with the FidelityFX SDK's `signedbin` folder. Without them the plugin builds without upscaling. DLSS 5 also needs
+  `nvngx_dlssnr.dll` beside the exe at run time.
+
+Without `rexgpu-regpu.dll` the game uses the SDK's own Xenos renderer.
+
+## 6. Run
+Put the game's files (the folder with `default.xex`) into `Game\` beside
+`fifa09.exe`, or start it with `--game_data_root=<folder>`. Saves and the shader cache go to `userdata\` beside the exe.
+
+Checked on 29 Dec 2026 from a clean tree: codegen, `fifa09.exe` and `rexgpu-regpu.dll` built against the SDK at `bd833a2` with Visual
+Studio 2026's clang; first start, a new profile and a Kick-Off match on Direct3D 12.

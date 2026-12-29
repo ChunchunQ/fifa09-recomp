@@ -1,0 +1,23 @@
+# Functions only reached through addresses, pointers in data or lis/addi (tools/py/ptrgap.py). First codegen 23 Dec 2026.
+[functions]
+0x82359E30 = { size = 0x1C }  # lis
+0x823E5810 = { size = 0x10 }  # lis
+0x82475A38 = { size = 0x10 }  # lis
+0x82475A48 = { size = 0x10 }  # lis
+0x82475A58 = { size = 0x10 }  # lis
+0x82475A68 = { size = 0x10 }  # lis
+0x82475A78 = { size = 0x10 }  # lis
+0x82475A88 = { size = 0x10 }  # lis
+0x82475A98 = { size = 0x10 }  # lis
+0x82475AA8 = { size = 0x10 }  # lis
+0x82475AB8 = { size = 0x10 }  # lis
+0x82475AC8 = { size = 0x10 }  # lis
+0x8256EFA0 = { size = 0x8 }  # lis
+0x8256EFA8 = { size = 0x1C }  # lis
+0x82D02230 = { size = 0x10 }  # lis
+0x82D73760 = { size = 0xC }  # lis
+0x82DE48D8 = { size = 0x18 }  # lis
+0x82DE48F0 = { size = 0x18 }  # lis
+0x82DFEE00 = { size = 0x14 }  # lis
+0x82EB7C78 = { size = 0x88 }  # lis
+0x82FC8B18 = { size = 0x10 }  # lis

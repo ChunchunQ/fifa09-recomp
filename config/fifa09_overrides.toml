@@ -1,0 +1,20 @@
+# FIFA 09: codegen hooks. Guards for the game's heaps: memory_hooks.toml.
+[functions]
+
+# Cutscenes ask for present interval 2 (30 fps): after "li r4, 2" in sub_82911A60 (FIFA 08 0x8260DEE4).
+[[midasm_hook]]
+name = "FifaPresentIntervalHook"
+address = 0x82911BC4
+registers = ["r4"]
+
+# 40 fps limit in scenes: after "li r4, 40" in sub_823115F8 (FIFA 08 0x8227EACC).
+[[midasm_hook]]
+name = "FifaCutsceneLimitHook"
+address = 0x8231167C
+registers = ["r4"]
+
+# Diagnostics: the fixed-step ticker wait sub_8230A0B8, after "mflr r12".
+[[midasm_hook]]
+name = "FifaTickerTraceHook"
+address = 0x8230A0BC
+registers = ["r3", "r12"]
